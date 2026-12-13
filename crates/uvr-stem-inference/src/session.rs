@@ -8,6 +8,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Value;
 
+use crate::backend::{DeviceKind, ProviderPolicy, ProviderSelectionStatus, ProviderStatus};
 use uvr_stem_core::{Error, Result};
 
 static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
@@ -48,6 +49,7 @@ pub struct InferenceSession {
     pub input_names: Vec<String>,
     pub output_names: Vec<String>,
     use_gpu: bool,
+    pub provider_status: ProviderStatus,
 }
 
 // ORT sessions are internally thread-safe (they carry an Arc'd inner).
@@ -58,6 +60,40 @@ impl InferenceSession {
     /// Load a model on the CPU execution provider.
     pub fn load(path: &Path) -> Result<Self> {
         Self::load_on_device(path, false)
+    }
+
+    pub fn load_with_policy(path: &Path, policy: ProviderPolicy) -> Result<Self> {
+        let resolved = policy.resolve().map_err(Error::Unsupported)?;
+        match resolved.active {
+            DeviceKind::Cpu => {
+                let mut session = Self::load_on_device(path, false)?;
+                session.provider_status = resolved;
+                Ok(session)
+            }
+            DeviceKind::Cuda => match Self::load_on_device(path, true) {
+                Ok(mut session) => {
+                    session.provider_status = resolved;
+                    Ok(session)
+                }
+                Err(error) if policy.allow_cpu_fallback => {
+                    let mut session = Self::load_on_device(path, false).map_err(|cpu_error| {
+                        Error::Inference(format!(
+                            "CUDA initialization failed: {error}; CPU fallback also failed: {cpu_error}"
+                        ))
+                    })?;
+                    session.provider_status = ProviderStatus {
+                        requested: DeviceKind::Cuda,
+                        active: DeviceKind::Cpu,
+                        fallback_enabled: true,
+                        fallback_used: true,
+                        status: ProviderSelectionStatus::Fallback,
+                        detail: format!("CUDA initialization failed ({error}); using CPU fallback"),
+                    };
+                    Ok(session)
+                }
+                Err(error) => Err(error),
+            },
+        }
     }
 
     /// Load a model, requesting the CUDA execution provider when `use_gpu` is set.
@@ -115,6 +151,26 @@ impl InferenceSession {
             input_names,
             output_names,
             use_gpu,
+            provider_status: ProviderStatus {
+                requested: if use_gpu {
+                    DeviceKind::Cuda
+                } else {
+                    DeviceKind::Cpu
+                },
+                active: if use_gpu {
+                    DeviceKind::Cuda
+                } else {
+                    DeviceKind::Cpu
+                },
+                fallback_enabled: false,
+                fallback_used: false,
+                status: ProviderSelectionStatus::Selected,
+                detail: if use_gpu {
+                    "CUDAExecutionProvider initialized".into()
+                } else {
+                    "CPUExecutionProvider selected explicitly".into()
+                },
+            },
         })
     }
 

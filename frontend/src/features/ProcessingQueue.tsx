@@ -106,6 +106,13 @@ export default function ProcessingQueue() {
                 />
               </div>
               {j.error && <div className="text-xs text-red-400 mt-2">{j.error}</div>}
+              {j.provider && (
+                <div className="text-xs text-slate-400 mt-2">
+                  Provider: <span className="font-mono text-slate-300">{j.provider.active}</span>
+                  {j.provider.fallbackUsed && <span className="ml-2 text-amber-300">CPU fallback</span>}
+                  {j.provider.detail && <span className="block text-slate-500 mt-1">{j.provider.detail}</span>}
+                </div>
+              )}
               {j.outputs.length > 0 && (
                 <ul className="text-xs font-mono text-slate-500 mt-2 space-y-0.5">
                   {j.outputs.map((o, i) => (

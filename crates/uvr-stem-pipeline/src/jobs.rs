@@ -1,10 +1,11 @@
 //! Job queue with progress events and cancellation (frontend never blocks).
 
 use crossbeam_channel::Sender;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 
 use ndarray::Array2;
 use uvr_stem_audio::{decode_file, encode_file, ExportFormat, WavBitDepth};
@@ -29,6 +30,13 @@ pub enum JobEvent {
         job_id: u64,
         stem: String,
         path: String,
+    },
+    ProviderSelected {
+        job_id: u64,
+        requested: String,
+        active: String,
+        fallback_used: bool,
+        detail: String,
     },
     Completed {
         job_id: u64,
@@ -83,17 +91,231 @@ pub struct JobHandle {
     pub id: u64,
     pub status: Mutex<JobStatus>,
     pub cancel: Arc<AtomicBool>,
+    pub estimated_bytes: u64,
+    pub stage: Mutex<String>,
+    pub fraction: Mutex<f32>,
+    event_tx: Mutex<Option<Sender<JobEvent>>>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ResourceEstimate {
+    pub model_weights_bytes: u64,
+    pub decoded_audio_bytes: u64,
+    pub stft_bytes: u64,
+    pub inference_bytes: u64,
+    pub output_bytes: u64,
+    pub temporary_bytes: u64,
+}
+
+impl ResourceEstimate {
+    pub fn total_bytes(&self) -> u64 {
+        self.model_weights_bytes
+            .saturating_add(self.decoded_audio_bytes)
+            .saturating_add(self.stft_bytes)
+            .saturating_add(self.inference_bytes)
+            .saturating_add(self.output_bytes)
+            .saturating_add(self.temporary_bytes)
+    }
+}
+
+pub fn estimate_resource_bytes(
+    model_weights_bytes: u64,
+    audio_frames: u64,
+    sample_rate: u32,
+    segment_size: usize,
+    dim_f: usize,
+    stem_count: usize,
+) -> Option<ResourceEstimate> {
+    let spectral = crate::mdx::estimate_spectral_working_set_bytes(segment_size, dim_f)?;
+    let decoded_audio_bytes = if sample_rate == 0 {
+        0
+    } else {
+        audio_frames
+            .saturating_mul(44100)
+            .checked_div(sample_rate as u64)
+            .unwrap_or(0)
+    }
+    .saturating_mul(2)
+    .saturating_mul(std::mem::size_of::<f32>() as u64);
+    let inference_bytes = spectral.saturating_mul(4);
+    let output_bytes = audio_frames
+        .saturating_mul(stem_count as u64)
+        .saturating_mul(2)
+        .saturating_mul(std::mem::size_of::<f32>() as u64);
+    Some(ResourceEstimate {
+        model_weights_bytes,
+        decoded_audio_bytes,
+        stft_bytes: spectral,
+        inference_bytes,
+        output_bytes,
+        temporary_bytes: spectral.saturating_add(output_bytes),
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SchedulerConfig {
+    pub max_concurrency: usize,
+    pub memory_budget_bytes: u64,
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrency: 1,
+            memory_budget_bytes: u64::MAX,
+        }
+    }
+}
+
+struct JobEntry {
+    request: JobRequest,
+    session_factory: SessionFactory,
+    params_provider: Arc<dyn Fn(&str) -> Result<MdxParams> + Send + Sync>,
+    event_tx: Sender<JobEvent>,
+    handle: Arc<JobHandle>,
+}
+
+struct SchedulerState {
+    handles: Vec<Arc<JobHandle>>,
+    pending: VecDeque<JobEntry>,
+    running: usize,
+    reserved_bytes: u64,
+    shutting_down: bool,
+}
+
 pub struct JobQueue {
     counter: AtomicU64,
-    handles: Mutex<Vec<Arc<JobHandle>>>,
+    state: Arc<(Mutex<SchedulerState>, Condvar)>,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+    config: SchedulerConfig,
 }
 
 impl JobQueue {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_config(SchedulerConfig::default())
+    }
+
+    pub fn with_config(config: SchedulerConfig) -> Self {
+        let max_concurrency = config.max_concurrency.max(1);
+        let config = SchedulerConfig {
+            max_concurrency,
+            ..config
+        };
+        let state = Arc::new((
+            Mutex::new(SchedulerState {
+                handles: Vec::new(),
+                pending: VecDeque::new(),
+                running: 0,
+                reserved_bytes: 0,
+                shutting_down: false,
+            }),
+            Condvar::new(),
+        ));
+        let mut workers = Vec::new();
+        for _ in 0..max_concurrency {
+            let state = state.clone();
+            let memory_budget = config.memory_budget_bytes;
+            let worker = thread::spawn(move || loop {
+                let entry = {
+                    let (lock, wake) = &*state;
+                    let mut guard = lock.lock().unwrap();
+                    loop {
+                        if guard.shutting_down {
+                            return;
+                        }
+                        if guard.running >= max_concurrency {
+                            guard = wake.wait(guard).unwrap();
+                            continue;
+                        }
+                        let position = guard.pending.iter().position(|entry| {
+                            *entry.handle.status.lock().unwrap() == JobStatus::Queued
+                                && guard
+                                    .reserved_bytes
+                                    .saturating_add(entry.handle.estimated_bytes)
+                                    <= memory_budget
+                        });
+                        if let Some(position) = position {
+                            let entry = guard.pending.remove(position).unwrap();
+                            guard.running += 1;
+                            guard.reserved_bytes = guard
+                                .reserved_bytes
+                                .saturating_add(entry.handle.estimated_bytes);
+                            break entry;
+                        }
+                        guard = wake.wait(guard).unwrap();
+                    }
+                };
+
+                let id = entry.handle.id;
+                {
+                    *entry.handle.status.lock().unwrap() = JobStatus::Running;
+                    *entry.handle.stage.lock().unwrap() = "starting".into();
+                }
+                let _ = entry.event_tx.send(JobEvent::Started { job_id: id });
+                let result = run_job(
+                    &entry.request,
+                    &entry.session_factory,
+                    &entry.params_provider,
+                    id,
+                    &entry.handle.cancel,
+                    &entry.event_tx,
+                    &entry.handle,
+                );
+                {
+                    let (lock, wake) = &*state;
+                    let mut guard = lock.lock().unwrap();
+                    guard.running = guard.running.saturating_sub(1);
+                    guard.reserved_bytes = guard
+                        .reserved_bytes
+                        .saturating_sub(entry.handle.estimated_bytes);
+                    match result {
+                        Ok(()) if entry.handle.cancel.load(Ordering::SeqCst) => {
+                            *entry.handle.status.lock().unwrap() = JobStatus::Cancelled;
+                            let _ = entry.event_tx.send(JobEvent::Failed {
+                                job_id: id,
+                                error: "cancelled".into(),
+                            });
+                        }
+                        Ok(()) => {
+                            *entry.handle.status.lock().unwrap() = JobStatus::Completed;
+                            let _ = entry.event_tx.send(JobEvent::Completed { job_id: id });
+                        }
+                        Err(Error::Cancelled) => {
+                            *entry.handle.status.lock().unwrap() = JobStatus::Cancelled;
+                            let _ = entry.event_tx.send(JobEvent::Failed {
+                                job_id: id,
+                                error: "cancelled".into(),
+                            });
+                        }
+                        Err(e)
+                            if entry.handle.cancel.load(Ordering::SeqCst)
+                                || e.to_string().eq_ignore_ascii_case("cancelled") =>
+                        {
+                            *entry.handle.status.lock().unwrap() = JobStatus::Cancelled;
+                            let _ = entry.event_tx.send(JobEvent::Failed {
+                                job_id: id,
+                                error: "cancelled".into(),
+                            });
+                        }
+                        Err(e) => {
+                            *entry.handle.status.lock().unwrap() = JobStatus::Failed;
+                            let _ = entry.event_tx.send(JobEvent::Failed {
+                                job_id: id,
+                                error: e.to_string(),
+                            });
+                        }
+                    }
+                    wake.notify_all();
+                }
+            });
+            workers.push(worker);
+        }
+        Self {
+            counter: AtomicU64::new(0),
+            state,
+            workers: Mutex::new(workers),
+            config,
+        }
     }
 
     pub fn submit(
@@ -102,56 +324,63 @@ impl JobQueue {
         session_factory: SessionFactory,
         params_provider: Arc<dyn Fn(&str) -> Result<MdxParams> + Send + Sync>,
         event_tx: Sender<JobEvent>,
-    ) -> u64 {
+        estimated_bytes: u64,
+    ) -> std::result::Result<u64, String> {
         let id = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
         let handle = Arc::new(JobHandle {
             id,
             status: Mutex::new(JobStatus::Queued),
             cancel: Arc::new(AtomicBool::new(false)),
+            estimated_bytes,
+            stage: Mutex::new("queued".into()),
+            fraction: Mutex::new(0.0),
+            event_tx: Mutex::new(Some(event_tx.clone())),
         });
-        self.handles.lock().unwrap().push(handle.clone());
-
-        let h = handle.clone();
-        thread::spawn(move || {
-            *h.status.lock().unwrap() = JobStatus::Running;
-            let _ = event_tx.send(JobEvent::Started { job_id: id });
-            let result = run_job(
-                &request,
-                &session_factory,
-                &params_provider,
-                id,
-                &h.cancel,
-                &event_tx,
-            );
-            match result {
-                Ok(()) => {
-                    *h.status.lock().unwrap() = JobStatus::Completed;
-                    let _ = event_tx.send(JobEvent::Completed { job_id: id });
-                }
-                Err(Error::Cancelled) => {
-                    *h.status.lock().unwrap() = JobStatus::Cancelled;
-                    let _ = event_tx.send(JobEvent::Failed {
-                        job_id: id,
-                        error: "cancelled".into(),
-                    });
-                }
-                Err(e) => {
-                    *h.status.lock().unwrap() = JobStatus::Failed;
-                    let _ = event_tx.send(JobEvent::Failed {
-                        job_id: id,
-                        error: e.to_string(),
-                    });
-                }
-            }
+        let (lock, wake) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        if guard.shutting_down {
+            return Err("job scheduler is shutting down".into());
+        }
+        if estimated_bytes > self.config.memory_budget_bytes {
+            return Err(format!(
+                "estimated memory ({estimated_bytes} bytes) exceeds the configured memory budget ({} bytes); reduce the segment size or stop other jobs",
+                self.config.memory_budget_bytes
+            ));
+        }
+        guard.handles.push(handle.clone());
+        guard.pending.push_back(JobEntry {
+            request,
+            session_factory,
+            params_provider,
+            event_tx,
+            handle,
         });
-        id
+        wake.notify_all();
+        Ok(id)
     }
 
     pub fn cancel(&self, id: u64) -> bool {
-        let handles = self.handles.lock().unwrap();
-        for h in handles.iter() {
+        let (lock, wake) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        for h in guard.handles.iter() {
             if h.id == id {
                 h.cancel.store(true, Ordering::SeqCst);
+                if *h.status.lock().unwrap() == JobStatus::Queued {
+                    *h.status.lock().unwrap() = JobStatus::Cancelled;
+                    if let Some(tx) = h.event_tx.lock().unwrap().as_ref() {
+                        let _ = tx.send(JobEvent::Failed {
+                            job_id: id,
+                            error: "cancelled".into(),
+                        });
+                    }
+                    for position in 0..guard.pending.len() {
+                        if guard.pending[position].handle.id == id {
+                            guard.pending.remove(position);
+                            break;
+                        }
+                    }
+                }
+                wake.notify_all();
                 return true;
             }
         }
@@ -159,19 +388,85 @@ impl JobQueue {
     }
 
     pub fn list(&self) -> Vec<(u64, JobStatus)> {
-        self.handles
-            .lock()
-            .unwrap()
+        let (lock, _) = &*self.state;
+        let guard = lock.lock().unwrap();
+        guard
+            .handles
             .iter()
             .map(|h| (h.id, *h.status.lock().unwrap()))
             .collect()
     }
+
+    pub fn snapshot(&self) -> Vec<JobSnapshot> {
+        let (lock, _) = &*self.state;
+        let guard = lock.lock().unwrap();
+        guard
+            .handles
+            .iter()
+            .map(|handle| JobSnapshot {
+                id: handle.id,
+                status: *handle.status.lock().unwrap(),
+                stage: handle.stage.lock().unwrap().clone(),
+                fraction: *handle.fraction.lock().unwrap(),
+            })
+            .collect()
+    }
+
+    pub fn shutdown(&self) {
+        let (lock, wake) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        guard.shutting_down = true;
+        for handle in guard.pending.iter().map(|entry| entry.handle.clone()) {
+            handle.cancel.store(true, Ordering::SeqCst);
+            *handle.status.lock().unwrap() = JobStatus::Cancelled;
+            if let Some(tx) = handle.event_tx.lock().unwrap().as_ref() {
+                let _ = tx.send(JobEvent::Failed {
+                    job_id: handle.id,
+                    error: "cancelled".into(),
+                });
+            }
+        }
+        guard.pending.clear();
+        wake.notify_all();
+    }
+
+    pub fn join(&self) {
+        let mut workers = self.workers.lock().unwrap();
+        for worker in workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+
+    pub fn running_count(&self) -> usize {
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap().running
+    }
+
+    pub fn reserved_bytes(&self) -> u64 {
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap().reserved_bytes
+    }
+
+    pub fn config(&self) -> SchedulerConfig {
+        self.config
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct JobSnapshot {
+    pub id: u64,
+    pub status: JobStatus,
+    pub stage: String,
+    pub fraction: f32,
 }
 
 /// Operations a loaded model session must provide to the pipeline.
 /// Operates at packed-spectrogram level: [1, 4, dim_f, frames] → prediction.
 pub trait SessionOps: Send {
     fn run(&mut self, spec: &ndarray::Array4<f32>) -> Result<ndarray::Array4<f32>>;
+    fn provider_metadata(&self) -> Option<(String, String, bool, String)> {
+        None
+    }
 }
 
 pub type SessionFactory = Arc<dyn Fn(&str) -> Result<Box<dyn SessionOps>> + Send + Sync>;
@@ -212,7 +507,18 @@ fn run_job(
     job_id: u64,
     cancel: &AtomicBool,
     event_tx: &Sender<JobEvent>,
+    handle: &Arc<JobHandle>,
 ) -> Result<()> {
+    let set_progress = |stage: &str, fraction: f32| {
+        *handle.stage.lock().unwrap() = stage.into();
+        *handle.fraction.lock().unwrap() = fraction;
+        let _ = event_tx.send(JobEvent::Progress {
+            job_id,
+            stage: stage.into(),
+            fraction,
+        });
+    };
+
     // 1. Validate + decode
     check_cancel(cancel)?;
     let input = PathBuf::from(&request.input_path);
@@ -222,11 +528,7 @@ fn run_job(
             input.display()
         )));
     }
-    let _ = event_tx.send(JobEvent::Progress {
-        job_id,
-        stage: "decode".into(),
-        fraction: 0.0,
-    });
+    set_progress("decode", 0.0);
     let decoded = decode_file(&input).map_err(|error| {
         Error::Decode(format!(
             "Could not decode this audio input. Verify that it is a supported audio file (WAV, FLAC, MP3, AAC/M4A, OGG/Opus, or AIFF). Details: {error}"
@@ -235,11 +537,7 @@ fn run_job(
     let stereo = decoded.to_stereo()?;
 
     // 2. Resample to the MDX working rate (44.1 kHz).
-    let _ = event_tx.send(JobEvent::Progress {
-        job_id,
-        stage: "resample".into(),
-        fraction: 0.05,
-    });
+    set_progress("resample", 0.05);
     let mix = if stereo.sample_rate == 44100 {
         Array2::from_shape_vec((2, stereo.num_frames()), stereo.to_interleaved())
             .map_err(|e| Error::Pipeline(format!("mix shape: {e}")))?
@@ -261,19 +559,23 @@ fn run_job(
 
     // 3. Model params + session
     check_cancel(cancel)?;
-    let _ = event_tx.send(JobEvent::Progress {
-        job_id,
-        stage: "load_model".into(),
-        fraction: 0.10,
-    });
+    set_progress("load_model", 0.10);
     let params = params_provider(&request.model_id)?;
     let mut wrapper = session_factory(&request.model_id)?;
+    if let Some((requested, active, fallback_used, detail)) = wrapper.provider_metadata() {
+        let _ = event_tx.send(JobEvent::ProviderSelected {
+            job_id,
+            requested,
+            active,
+            fallback_used,
+            detail,
+        });
+    }
 
     // 4. Inference with chunked progress
     let sep = MdxSeparator::new(params, request.segment_size, request.overlap);
     let mut frac = 0.10f32;
     let source = {
-        let event_tx = event_tx.clone();
         let mut predict = |spec: &ndarray::Array4<f32>| -> Result<ndarray::Array4<f32>> {
             check_cancel(cancel)?;
             wrapper.run(spec)
@@ -282,22 +584,14 @@ fn run_job(
             let f = 0.10 + 0.75 * p;
             if (f - frac).abs() > 0.02 {
                 frac = f;
-                let _ = event_tx.send(JobEvent::Progress {
-                    job_id,
-                    stage: "inference".into(),
-                    fraction: f,
-                });
+                set_progress("inference", f);
             }
         })?
     };
 
     // 5. Export primary + secondary (mix - source) stems
     check_cancel(cancel)?;
-    let _ = event_tx.send(JobEvent::Progress {
-        job_id,
-        stage: "export".into(),
-        fraction: 0.90,
-    });
+    set_progress("export", 0.90);
     let out_dir = PathBuf::from(&request.output_dir);
     std::fs::create_dir_all(&out_dir)?;
     let base = output_base_name(&input, request.sample_seconds.is_some());
@@ -324,8 +618,17 @@ fn run_job(
         ExportStems::Instrumental => vec![("Instrumental", secondary_vec)],
     };
 
+    let mut created_paths: Vec<PathBuf> = Vec::new();
+    let mut temporary_paths: Vec<PathBuf> = Vec::new();
     for (stem_name, data) in selected {
+        check_cancel(cancel).map_err(|error| {
+            for path in created_paths.iter().chain(temporary_paths.iter()) {
+                let _ = std::fs::remove_file(path);
+            }
+            error
+        })?;
         let wav_path = out_dir.join(format!("{base}_({stem_name}).wav"));
+        let wav_temp = out_dir.join(format!("{base}_({stem_name}).wav.part"));
         let audio = uvr_stem_audio::decode::DecodedAudio {
             sample_rate: 44100,
             channels: vec![
@@ -333,10 +636,34 @@ fn run_job(
                 data[data.len() / 2..].to_vec(),
             ],
         };
-        // Write the working WAV before encoding the selected export format.
-        encode_file(&audio, &wav_path, ExportFormat::Wav, WavBitDepth::F32, 320)?;
+        // Write temporary files and atomically promote them only after encoding succeeds.
+        encode_file(&audio, &wav_temp, ExportFormat::Wav, WavBitDepth::F32, 320).map_err(
+            |error| {
+                let _ = std::fs::remove_file(&wav_temp);
+                for path in created_paths.iter() {
+                    let _ = std::fs::remove_file(path);
+                }
+                error
+            },
+        )?;
+        temporary_paths.push(wav_temp.clone());
+        check_cancel(cancel).map_err(|error| {
+            for path in created_paths.iter().chain(temporary_paths.iter()) {
+                let _ = std::fs::remove_file(path);
+            }
+            error
+        })?;
         match fmt {
             ExportFormat::Wav => {
+                std::fs::rename(&wav_temp, &wav_path).map_err(|error| {
+                    let _ = std::fs::remove_file(&wav_temp);
+                    for path in created_paths.iter() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Error::Io(error)
+                })?;
+                temporary_paths.retain(|path| path != &wav_temp);
+                created_paths.push(wav_path.clone());
                 let _ = event_tx.send(JobEvent::StemDone {
                     job_id,
                     stem: stem_name.into(),
@@ -349,14 +676,44 @@ fn run_job(
                     ExportFormat::Mp3 => out_dir.join(format!("{base}_({stem_name}).mp3")),
                     ExportFormat::Wav => unreachable!(),
                 };
+                let final_temp = out_dir.join(format!(
+                    "{}.part",
+                    final_path.file_name().unwrap_or_default().to_string_lossy()
+                ));
                 encode_file(
                     &audio,
-                    &final_path,
+                    &final_temp,
                     other,
                     WavBitDepth::F32,
                     request.mp3_bitrate,
-                )?;
-                std::fs::remove_file(&wav_path).ok();
+                )
+                .map_err(|error| {
+                    let _ = std::fs::remove_file(&wav_temp);
+                    let _ = std::fs::remove_file(&final_temp);
+                    for path in created_paths.iter() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    error
+                })?;
+                temporary_paths.push(final_temp.clone());
+                check_cancel(cancel).map_err(|error| {
+                    for path in created_paths.iter().chain(temporary_paths.iter()) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    error
+                })?;
+                std::fs::rename(&final_temp, &final_path).map_err(|error| {
+                    let _ = std::fs::remove_file(&wav_temp);
+                    let _ = std::fs::remove_file(&final_temp);
+                    for path in created_paths.iter() {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Error::Io(error)
+                })?;
+                temporary_paths.retain(|path| path != &wav_temp && path != &final_temp);
+                let _ = std::fs::remove_file(&wav_temp);
+                let _ = std::fs::remove_file(&wav_path);
+                created_paths.push(final_path.clone());
                 let _ = event_tx.send(JobEvent::StemDone {
                     job_id,
                     stem: stem_name.into(),
@@ -366,17 +723,14 @@ fn run_job(
         }
     }
 
-    let _ = event_tx.send(JobEvent::Progress {
-        job_id,
-        stage: "done".into(),
-        fraction: 1.0,
-    });
+    set_progress("done", 1.0);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn preview_duration_never_exceeds_thirty_seconds() {
@@ -398,5 +752,104 @@ mod tests {
 
         assert_eq!(output_base_name(input, false), "song");
         assert_eq!(output_base_name(input, true), "song_preview");
+    }
+
+    fn test_request() -> JobRequest {
+        JobRequest {
+            input_path: "/definitely/missing/input.wav".into(),
+            output_dir: "/tmp".into(),
+            model_id: "test".into(),
+            segment_size: 256,
+            overlap: 0.25,
+            export_format: ExportFormatChoice::Wav,
+            mp3_bitrate: 320,
+            use_gpu: false,
+            export_stems: ExportStems::Both,
+            sample_seconds: None,
+        }
+    }
+
+    fn test_factories() -> (
+        SessionFactory,
+        Arc<dyn Fn(&str) -> Result<MdxParams> + Send + Sync>,
+    ) {
+        let session_factory: SessionFactory =
+            Arc::new(|_| Err(Error::Unsupported("test session".into())));
+        let params_provider: Arc<dyn Fn(&str) -> Result<MdxParams> + Send + Sync> =
+            Arc::new(|_| {
+                Ok(MdxParams {
+                    dim_t: 256,
+                    dim_f: 3072,
+                    n_fft: 6144,
+                    compensate: 1.0,
+                    primary_stem: "Vocals".into(),
+                })
+            });
+        (session_factory, params_provider)
+    }
+
+    #[test]
+    fn resource_estimate_includes_all_major_consumers() {
+        let estimate = estimate_resource_bytes(100_000_000, 44100 * 60, 44100, 256, 3072, 2)
+            .expect("estimate should be available");
+
+        assert!(estimate.model_weights_bytes > 0);
+        assert!(estimate.decoded_audio_bytes > 0);
+        assert!(estimate.stft_bytes > 0);
+        assert!(estimate.inference_bytes >= estimate.stft_bytes);
+        assert!(estimate.output_bytes > 0);
+        assert!(estimate.temporary_bytes > 0);
+    }
+
+    #[test]
+    fn scheduler_rejects_jobs_over_memory_budget() {
+        let queue = JobQueue::with_config(SchedulerConfig {
+            max_concurrency: 1,
+            memory_budget_bytes: 1024,
+        });
+        let (session_factory, params_provider) = test_factories();
+        let (tx, _rx) = crossbeam_channel::unbounded();
+
+        let result = queue.submit(test_request(), session_factory, params_provider, tx, 2048);
+
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("memory budget"));
+        queue.shutdown();
+        queue.join();
+    }
+
+    #[test]
+    fn cancellation_is_reported_for_running_and_pending_jobs() {
+        let queue = JobQueue::with_config(SchedulerConfig {
+            max_concurrency: 1,
+            memory_budget_bytes: u64::MAX,
+        });
+        let (session_factory, params_provider) = test_factories();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let id = queue
+            .submit(test_request(), session_factory, params_provider, tx, 1024)
+            .expect("job should submit");
+
+        assert!(queue.cancel(id));
+        let mut final_status = JobStatus::Queued;
+        for _ in 0..100 {
+            final_status = queue
+                .snapshot()
+                .into_iter()
+                .find(|job| job.id == id)
+                .map(|job| job.status)
+                .unwrap();
+            if final_status == JobStatus::Cancelled {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(final_status, JobStatus::Cancelled);
+        let saw_cancelled = rx
+            .try_iter()
+            .any(|event| matches!(event, JobEvent::Failed { error, .. } if error == "cancelled"));
+        assert!(saw_cancelled);
+        queue.shutdown();
+        queue.join();
     }
 }

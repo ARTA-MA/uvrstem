@@ -130,11 +130,13 @@ export default function SeparationWorkspace() {
   const { preferences, presets, selectedPresetId } = storedData;
   const [presetName, setPresetName] = useState("");
   const [useGpu, setUseGpu] = useState(false);
+  const [cpuFallback, setCpuFallback] = useState(true);
   const [vocalsOnly, setVocalsOnly] = useState(false);
   const [instrumentalOnly, setInstrumentalOnly] = useState(false);
   const [sampleMode, setSampleMode] = useState(false);
   const [estimatedMemoryBytes, setEstimatedMemoryBytes] = useState<number | null>(null);
   const [memoryEstimateError, setMemoryEstimateError] = useState("");
+  const [resourceRecommendation, setResourceRecommendation] = useState("");
   // GPU inference needs a CUDA provider reported as available by the backend.
   const gpuAvailable = useAppStore((s) => s.providers.some((p) => p.kind === "cuda" && p.available));
   const [error, setError] = useState("");
@@ -152,6 +154,7 @@ export default function SeparationWorkspace() {
     `${t("memoryEstimate")}: ${memoryEstimateLabel}`,
     t("memoryEstimateNote"),
     preferences.segmentSize >= 512 ? t("largeSegmentWarning") : "",
+    resourceRecommendation,
     memoryEstimateError ? `${t("memoryEstimateError")} ${memoryEstimateError}` : "",
   ].filter(Boolean).join(" ");
 
@@ -159,11 +162,27 @@ export default function SeparationWorkspace() {
     let cancelled = false;
     setEstimatedMemoryBytes(null);
     setMemoryEstimateError("");
+    setResourceRecommendation("");
     if (!preferences.modelId) return;
 
-    void api.estimateSegmentMemory(preferences.modelId, preferences.segmentSize)
-      .then((bytes) => {
-        if (!cancelled) setEstimatedMemoryBytes(bytes);
+    void api.estimateJobMemory({
+      modelId: preferences.modelId,
+      segmentSize: preferences.segmentSize,
+      overlap: preferences.overlap,
+      inputPath: previewPath || null,
+      sampleSeconds: sampleMode ? SAMPLE_SECONDS : null,
+      exportStems: vocalsOnly ? "vocals" : instrumentalOnly ? "instrumental" : "both",
+    })
+      .then((report) => {
+        if (!cancelled) {
+          setEstimatedMemoryBytes(report.estimate.model_weights_bytes
+            + report.estimate.decoded_audio_bytes
+            + report.estimate.stft_bytes
+            + report.estimate.inference_bytes
+            + report.estimate.output_bytes
+            + report.estimate.temporary_bytes);
+          setResourceRecommendation(report.recommendation);
+        }
       })
       .catch((cause: unknown) => {
         if (!cancelled) setMemoryEstimateError(String(cause));
@@ -172,7 +191,7 @@ export default function SeparationWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [preferences.modelId, preferences.segmentSize]);
+  }, [preferences.modelId, preferences.segmentSize, preferences.overlap, previewPath, sampleMode, vocalsOnly, instrumentalOnly]);
 
   function addInputPaths(paths: string[]) {
     const supportedPaths = paths.filter(isSupportedAudioPath);
@@ -255,7 +274,6 @@ export default function SeparationWorkspace() {
       return setError(t("modelError"));
     }
     if (vocalsOnly && instrumentalOnly) return setError(t("bothStemsError"));
-    if (useGpu && !gpuAvailable) return setError(t("gpuUnavailable"));
     setBusy(true);
     const submittedPaths = new Set<string>();
     const submissionErrors: string[] = [];
@@ -272,6 +290,7 @@ export default function SeparationWorkspace() {
             exportFormat: preferences.format,
             mp3Bitrate: preferences.bitrate,
             useGpu,
+            cpuFallback,
             exportStems: vocalsOnly ? "vocals" : instrumentalOnly ? "instrumental" : "both",
             sampleSeconds: sampleMode ? SAMPLE_SECONDS : null,
           });
@@ -473,6 +492,11 @@ export default function SeparationWorkspace() {
           <label title={gpuAvailable ? undefined : t("gpuUnavailable")}>
             <input type="checkbox" checked={useGpu} disabled={!gpuAvailable} onChange={(e) => setUseGpu(e.target.checked)} /> {t("gpuConversion")}
           </label>
+          {useGpu && (
+            <label>
+              <input type="checkbox" checked={cpuFallback} onChange={(e) => setCpuFallback(e.target.checked)} /> CPU fallback
+            </label>
+          )}
           <label><input type="checkbox" checked={vocalsOnly} onChange={(e) => { setVocalsOnly(e.target.checked); if (e.target.checked) setInstrumentalOnly(false); }} /> {t("vocalsOnly")}</label>
           <label><input type="checkbox" checked={instrumentalOnly} onChange={(e) => { setInstrumentalOnly(e.target.checked); if (e.target.checked) setVocalsOnly(false); }} /> {t("instrumentalOnly")}</label>
           <label><input type="checkbox" checked={sampleMode} onChange={(e) => setSampleMode(e.target.checked)} /> {t("sampleMode")}</label>

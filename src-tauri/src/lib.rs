@@ -30,11 +30,28 @@ fn load_state(data_dir: PathBuf) -> std::result::Result<AppState, uvr_stem_core:
     std::fs::create_dir_all(&data_dir)?;
     let catalog_path = catalog_path_for(&data_dir);
     let catalog = ModelCatalog::load(&catalog_path)?;
+    let max_concurrency = std::env::var("UVR_STEM_MAX_CONCURRENT_JOBS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(1);
+    let mut system = sysinfo::System::new_all();
+    system.refresh_memory();
+    let available_memory = system
+        .available_memory()
+        .max(system.total_memory().saturating_sub(system.used_memory()));
+    let memory_budget_bytes = std::env::var("UVR_STEM_MEMORY_BUDGET_BYTES")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(available_memory.saturating_mul(3).saturating_div(4));
     Ok(AppState {
         catalog: Mutex::new(catalog),
         catalog_path,
         sessions: SessionManager::new(),
-        queue: JobQueue::new(),
+        queue: JobQueue::with_config(uvr_stem_pipeline::jobs::SchedulerConfig {
+            max_concurrency,
+            memory_budget_bytes,
+        }),
         data_dir,
     })
 }
@@ -154,6 +171,80 @@ fn estimate_segment_memory(
         .ok_or_else(|| "could not estimate spectral working memory for this segment size".into())
 }
 
+#[derive(serde::Serialize)]
+struct ResourceEstimateReport {
+    estimate: uvr_stem_pipeline::jobs::ResourceEstimate,
+    available_memory_bytes: u64,
+    memory_budget_bytes: u64,
+    running_jobs: usize,
+    reserved_memory_bytes: u64,
+    recommendation: String,
+}
+
+#[tauri::command]
+fn estimate_job_memory(
+    state: State<'_, AppState>,
+    model_id: String,
+    segment_size: usize,
+    overlap: Option<f32>,
+    input_path: Option<String>,
+    sample_seconds: Option<u64>,
+    export_stems: ExportStemsChoice,
+) -> Result<ResourceEstimateReport, String> {
+    let catalog = state.catalog.lock().map_err(|error| error.to_string())?;
+    let model = catalog
+        .find(&model_id)
+        .ok_or_else(|| format!("model not found: {model_id}"))?;
+    let params = mdx_params_for(model).map_err(app_error)?;
+    let mut resampled_frames = 44100u64 * 300;
+    if let Some(input_path) = input_path {
+        if let Ok(decoded) = uvr_stem_audio::decode_file(&std::path::PathBuf::from(input_path)) {
+            resampled_frames = decoded
+                .num_frames()
+                .saturating_mul(44100)
+                .checked_div(decoded.sample_rate as usize)
+                .unwrap_or(0) as u64;
+            if let Some(seconds) = sample_seconds {
+                resampled_frames = resampled_frames.min(seconds.min(30) as u64 * 44100);
+            }
+        }
+    }
+    let stem_count = match export_stems {
+        ExportStemsChoice::Both => 2,
+        _ => 1,
+    };
+    let estimate = uvr_stem_pipeline::jobs::estimate_resource_bytes(
+        model.size_bytes,
+        resampled_frames,
+        44100,
+        segment_size,
+        params.dim_f,
+        stem_count,
+    )
+    .ok_or_else(|| "could not estimate resource requirements".to_string())?;
+    let mut system = sysinfo::System::new_all();
+    system.refresh_memory();
+    let available = system.available_memory();
+    let config = state.queue.config();
+    let recommendation = if estimate.total_bytes() > config.memory_budget_bytes {
+        "Reduce the segment size or stop running jobs; this estimate exceeds the configured memory budget."
+            .to_string()
+    } else if overlap.unwrap_or(0.25) >= 0.75 {
+        "High overlap increases temporary memory and processing work; consider 0.25 overlap."
+            .to_string()
+    } else {
+        "The estimated requirements fit the current resource budget.".to_string()
+    };
+    Ok(ResourceEstimateReport {
+        estimate,
+        available_memory_bytes: available,
+        memory_budget_bytes: config.memory_budget_bytes,
+        running_jobs: state.queue.running_count(),
+        reserved_memory_bytes: state.queue.reserved_bytes(),
+        recommendation,
+    })
+}
+
 #[tauri::command]
 fn list_downloadable_models() -> Vec<uvr_stem_models::download::DownloadableModel> {
     uvr_stem_models::download::list_downloadable()
@@ -242,7 +333,7 @@ fn remove_model(state: State<'_, AppState>, id: String) -> Result<bool, String> 
 
 /// Hardware monitor: real metrics from sysinfo (no simulation).
 #[tauri::command]
-fn hardware_info() -> serde_json::Value {
+fn hardware_info(state: State<'_, AppState>) -> serde_json::Value {
     use sysinfo::System;
     let mut sys = System::new_all();
     sys.refresh_all();
@@ -254,6 +345,8 @@ fn hardware_info() -> serde_json::Value {
     };
     let total_mem = sys.total_memory();
     let used_mem = sys.used_memory();
+    let scheduler = state.queue.config();
+    let jobs = state.queue.snapshot();
     serde_json::json!({
         "cpu": {
             "name": sys.cpus().first().map(|c| c.brand().trim().to_string()).unwrap_or_default(),
@@ -266,6 +359,13 @@ fn hardware_info() -> serde_json::Value {
             "used_percent": if total_mem > 0 { (used_mem as f64 / total_mem as f64) * 100.0 } else { 0.0 },
         },
         "providers": uvr_stem_inference::detect_providers(),
+        "scheduler": {
+            "max_concurrency": scheduler.max_concurrency,
+            "running_jobs": state.queue.running_count(),
+            "memory_budget_bytes": scheduler.memory_budget_bytes,
+            "reserved_memory_bytes": state.queue.reserved_bytes(),
+            "jobs": jobs,
+        },
     })
 }
 
@@ -280,9 +380,15 @@ struct SubmitJobArgs {
     mp3_bitrate: Option<u32>,
     #[serde(default)]
     use_gpu: bool,
+    #[serde(default = "default_cpu_fallback")]
+    cpu_fallback: bool,
     #[serde(default)]
     export_stems: ExportStemsChoice,
     sample_seconds: Option<u64>,
+}
+
+fn default_cpu_fallback() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -311,11 +417,13 @@ fn submit_job(
 
     // Build parameters from the curated model registry.
     let params = mdx_params_for(&entry).map_err(app_error)?;
+    let dim_f = params.dim_f;
 
     // Session factory: load ONNX via ONNX Runtime when ready, otherwise fail honestly
     let model_path = entry.file.clone();
     let model_status = entry.status;
     let use_gpu = args.use_gpu;
+    let cpu_fallback = args.cpu_fallback;
     let session_factory: uvr_stem_pipeline::jobs::SessionFactory = Arc::new(move |_id| {
         if model_status != ModelStatus::Ready {
             return Err(Error::Unsupported(format!(
@@ -323,7 +431,22 @@ fn submit_job(
                 model_status
             )));
         }
-        let mut session = InferenceSession::load_on_device(&model_path, use_gpu)?;
+        let policy = uvr_stem_inference::ProviderPolicy {
+            requested: if use_gpu {
+                uvr_stem_inference::DeviceKind::Cuda
+            } else {
+                uvr_stem_inference::DeviceKind::Cpu
+            },
+            allow_cpu_fallback: cpu_fallback,
+        };
+        let mut session = InferenceSession::load_with_policy(&model_path, policy)?;
+        let provider_status = session.provider_status.clone();
+        let provider_metadata = Some((
+            format!("{:?}", provider_status.requested).to_lowercase(),
+            format!("{:?}", provider_status.active).to_lowercase(),
+            provider_status.fallback_used,
+            provider_status.detail,
+        ));
         // Wrap session.run into the packed-spec predict closure.
         // MDX ONNX input: 'input' [batch, 4, dim_f, frames]; output: same layout.
         let run = move |spec: &ndarray::Array4<f32>| -> std::result::Result<ndarray::Array4<f32>, uvr_stem_core::Error> {
@@ -338,8 +461,10 @@ fn submit_job(
                 .map_err(|e| Error::Inference(format!("output not 4D: {e}")))?;
             Ok(view4.to_owned())
         };
-        Ok(Box::new(SessionOpsImpl { run: Box::new(run) })
-            as Box<dyn uvr_stem_pipeline::jobs::SessionOps>)
+        Ok(Box::new(SessionOpsImpl {
+            run: Box::new(run),
+            provider_metadata,
+        }) as Box<dyn uvr_stem_pipeline::jobs::SessionOps>)
     });
 
     let params_provider: Arc<
@@ -374,9 +499,41 @@ fn submit_job(
         },
         sample_seconds: args.sample_seconds,
     };
-    Ok(state
+    let mut resampled_frames = 44100u64 * 300;
+    if let Ok(decoded) = uvr_stem_audio::decode_file(&std::path::PathBuf::from(&req.input_path)) {
+        resampled_frames = decoded
+            .num_frames()
+            .saturating_mul(44100)
+            .checked_div(decoded.sample_rate as usize)
+            .unwrap_or(0) as u64;
+        if let Some(seconds) = req.sample_seconds {
+            resampled_frames = resampled_frames.min(seconds.min(30) as u64 * 44100);
+        }
+    }
+    let stem_count = match req.export_stems {
+        uvr_stem_pipeline::jobs::ExportStems::Both => 2,
+        _ => 1,
+    };
+    let estimate = uvr_stem_pipeline::jobs::estimate_resource_bytes(
+        entry.size_bytes,
+        resampled_frames,
+        44100,
+        req.segment_size,
+        dim_f,
+        stem_count,
+    )
+    .ok_or_else(|| "could not estimate resource requirements".to_string())?;
+
+    state
         .queue
-        .submit(req, session_factory, params_provider, tx))
+        .submit(
+            req,
+            session_factory,
+            params_provider,
+            tx,
+            estimate.total_bytes(),
+        )
+        .map_err(|error| error)
 }
 
 #[tauri::command]
@@ -385,8 +542,8 @@ fn cancel_job(state: State<'_, AppState>, job_id: u64) -> bool {
 }
 
 #[tauri::command]
-fn list_jobs(state: State<'_, AppState>) -> Vec<(u64, uvr_stem_pipeline::jobs::JobStatus)> {
-    state.queue.list()
+fn list_jobs(state: State<'_, AppState>) -> Vec<uvr_stem_pipeline::jobs::JobSnapshot> {
+    state.queue.snapshot()
 }
 
 /// Closure bundle passed to the job queue.
@@ -399,6 +556,7 @@ type PredictFn = Box<
 
 struct SessionOpsImpl {
     run: PredictFn,
+    provider_metadata: Option<(String, String, bool, String)>,
 }
 
 impl uvr_stem_pipeline::jobs::SessionOps for SessionOpsImpl {
@@ -407,6 +565,10 @@ impl uvr_stem_pipeline::jobs::SessionOps for SessionOpsImpl {
         spec: &ndarray::Array4<f32>,
     ) -> std::result::Result<ndarray::Array4<f32>, uvr_stem_core::Error> {
         (self.run)(spec)
+    }
+
+    fn provider_metadata(&self) -> Option<(String, String, bool, String)> {
+        self.provider_metadata.clone()
     }
 }
 
@@ -435,7 +597,7 @@ pub fn run() {
         )
         .init();
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -453,6 +615,7 @@ pub fn run() {
             audio_peaks,
             diagnostic_report,
             estimate_segment_memory,
+            estimate_job_memory,
             list_downloadable_models,
             download_model,
             import_model,
@@ -462,8 +625,17 @@ pub fn run() {
             cancel_job,
             list_jobs
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running UVR Stem");
+        .build(tauri::generate_context!())
+        .expect("error while building UVR Stem");
+    app.run(|app_handle, event| match event {
+        tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                state.queue.shutdown();
+                state.queue.join();
+            }
+        }
+        _ => {}
+    });
 }
 
 #[cfg(test)]

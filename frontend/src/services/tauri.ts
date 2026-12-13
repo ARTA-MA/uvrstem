@@ -74,6 +74,13 @@ export interface HardwareInfo {
   cpu: { name: string; cores: number; usage_percent: number };
   memory: { total_bytes: number; used_bytes: number; used_percent: number };
   providers: ProviderInfo[];
+  scheduler?: {
+    max_concurrency: number;
+    running_jobs: number;
+    memory_budget_bytes: number;
+    reserved_memory_bytes: number;
+    jobs: JobStatus[];
+  };
 }
 
 export interface DiagnosticReport {
@@ -93,16 +100,35 @@ export interface AudioWaveform {
   sample_rate: number;
 }
 
+export interface ResourceEstimateReport {
+  estimate: {
+    model_weights_bytes: number;
+    decoded_audio_bytes: number;
+    stft_bytes: number;
+    inference_bytes: number;
+    output_bytes: number;
+    temporary_bytes: number;
+  };
+  available_memory_bytes: number;
+  memory_budget_bytes: number;
+  running_jobs: number;
+  reserved_memory_bytes: number;
+  recommendation: string;
+}
+
 export type JobEvent =
   | { type: "started"; job_id: number }
   | { type: "progress"; job_id: number; stage: string; fraction: number }
   | { type: "stem_done"; job_id: number; stem: string; path: string }
+  | { type: "provider_selected"; job_id: number; requested: string; active: string; fallback_used: boolean; detail: string }
   | { type: "completed"; job_id: number }
   | { type: "failed"; job_id: number; error: string };
 
 export interface JobStatus {
   id: number;
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  stage: string;
+  fraction: number;
 }
 
 export interface SubmitJobArgs {
@@ -114,6 +140,7 @@ export interface SubmitJobArgs {
   exportFormat?: string;
   mp3Bitrate?: number;
   useGpu?: boolean;
+  cpuFallback?: boolean;
   exportStems?: "both" | "vocals" | "instrumental";
   sampleSeconds?: number | null;
 }
@@ -138,6 +165,22 @@ export const api = {
   }) => invoke<DiagnosticReport>("diagnostic_report", args),
   estimateSegmentMemory: (modelId: string, segmentSize: number) =>
     invoke<number>("estimate_segment_memory", { modelId, segmentSize }),
+  estimateJobMemory: (args: {
+    modelId: string;
+    segmentSize: number;
+    overlap: number;
+    inputPath: string | null;
+    sampleSeconds: number | null;
+    exportStems: "both" | "vocals" | "instrumental";
+  }) =>
+    invoke<ResourceEstimateReport>("estimate_job_memory", {
+      modelId: args.modelId,
+      segmentSize: args.segmentSize,
+      overlap: args.overlap,
+      inputPath: args.inputPath,
+      sampleSeconds: args.sampleSeconds,
+      exportStems: args.exportStems,
+    }),
   submitJob: (args: SubmitJobArgs) =>
     invoke<number>("submit_job", {
       args: {
@@ -149,6 +192,7 @@ export const api = {
         export_format: args.exportFormat ?? null,
         mp3_bitrate: args.mp3Bitrate ?? null,
         use_gpu: args.useGpu ?? false,
+        cpu_fallback: args.cpuFallback ?? true,
         export_stems: args.exportStems ?? "both",
         sample_seconds: args.sampleSeconds ?? null,
       },
