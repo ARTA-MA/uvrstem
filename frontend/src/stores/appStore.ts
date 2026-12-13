@@ -8,6 +8,12 @@ export interface QueueItem {
   status: "queued" | "running" | "completed" | "failed" | "cancelled";
   error?: string;
   outputs: { stem: string; path: string }[];
+  provider?: {
+    requested: string;
+    active: string;
+    fallbackUsed: boolean;
+    detail: string;
+  };
 }
 
 export type AppLanguage = "es" | "en";
@@ -147,6 +153,14 @@ export const useAppStore = create<AppState>((set, get) => ({
               ...get().history,
             ],
           });
+          break;
+        case "provider_selected":
+          item.provider = {
+            requested: ev.requested,
+            active: ev.active,
+            fallbackUsed: ev.fallback_used,
+            detail: ev.detail,
+          };
           break;
         case "completed":
           item.status = "completed";

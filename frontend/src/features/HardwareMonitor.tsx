@@ -95,6 +95,30 @@ export default function HardwareMonitor() {
           {t("cudaNotice")}
         </div>
       </div>
+
+      {info.scheduler && (
+        <div className="card">
+          <div className="label">Job scheduler</div>
+          <div className="grid grid-cols-2 gap-3 text-sm mt-2">
+            <div>
+              <div className="text-slate-500">Maximum concurrency</div>
+              <div className="font-mono text-slate-300">{info.scheduler.max_concurrency}</div>
+            </div>
+            <div>
+              <div className="text-slate-500">Running jobs</div>
+              <div className="font-mono text-slate-300">{info.scheduler.running_jobs}</div>
+            </div>
+            <div>
+              <div className="text-slate-500">Reserved memory</div>
+              <div className="font-mono text-slate-300">{fmtGb(info.scheduler.reserved_memory_bytes)}</div>
+            </div>
+            <div>
+              <div className="text-slate-500">Memory budget</div>
+              <div className="font-mono text-slate-300">{fmtGb(info.scheduler.memory_budget_bytes)}</div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

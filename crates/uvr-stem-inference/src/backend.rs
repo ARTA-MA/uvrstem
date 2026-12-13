@@ -17,6 +17,91 @@ pub struct ProviderInfo {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderSelectionStatus {
+    Selected,
+    Fallback,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProviderStatus {
+    pub requested: DeviceKind,
+    pub active: DeviceKind,
+    pub fallback_enabled: bool,
+    pub fallback_used: bool,
+    pub status: ProviderSelectionStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProviderPolicy {
+    pub requested: DeviceKind,
+    pub allow_cpu_fallback: bool,
+}
+
+impl ProviderPolicy {
+    pub fn resolve(self) -> std::result::Result<ProviderStatus, String> {
+        match self.requested {
+            DeviceKind::Cpu => Ok(ProviderStatus {
+                requested: DeviceKind::Cpu,
+                active: DeviceKind::Cpu,
+                fallback_enabled: self.allow_cpu_fallback,
+                fallback_used: false,
+                status: ProviderSelectionStatus::Selected,
+                detail: "CPUExecutionProvider selected explicitly".into(),
+            }),
+            DeviceKind::Cuda => {
+                let provider = detect_providers()
+                    .into_iter()
+                    .find(|provider| provider.kind == DeviceKind::Cuda);
+                if let Some(provider) = provider {
+                    if provider.available {
+                        return Ok(ProviderStatus {
+                            requested: DeviceKind::Cuda,
+                            active: DeviceKind::Cuda,
+                            fallback_enabled: self.allow_cpu_fallback,
+                            fallback_used: false,
+                            status: ProviderSelectionStatus::Selected,
+                            detail: provider.detail,
+                        });
+                    }
+                    if self.allow_cpu_fallback {
+                        return Ok(ProviderStatus {
+                            requested: DeviceKind::Cuda,
+                            active: DeviceKind::Cpu,
+                            fallback_enabled: true,
+                            fallback_used: true,
+                            status: ProviderSelectionStatus::Fallback,
+                            detail: format!(
+                                "CUDA unavailable ({}); using CPU fallback",
+                                provider.detail
+                            ),
+                        });
+                    }
+                    return Err(format!(
+                        "CUDA requested but unavailable: {}",
+                        provider.detail
+                    ));
+                }
+                if self.allow_cpu_fallback {
+                    Ok(ProviderStatus {
+                        requested: DeviceKind::Cuda,
+                        active: DeviceKind::Cpu,
+                        fallback_enabled: true,
+                        fallback_used: true,
+                        status: ProviderSelectionStatus::Fallback,
+                        detail: "CUDA provider not present; using CPU fallback".into(),
+                    })
+                } else {
+                    Err("CUDA requested but no CUDA provider is available".into())
+                }
+            }
+        }
+    }
+}
+
 /// Probe which execution providers this build can actually register.
 /// This is a compile-time + runtime capability report, not a simulation:
 /// CUDA provider availability depends on the ort build features and on
@@ -90,5 +175,34 @@ mod tests {
 
         assert!(cpu.available);
         assert_eq!(cpu.name, "CPUExecutionProvider");
+    }
+
+    #[test]
+    fn cpu_policy_is_explicit_and_never_claims_fallback() {
+        let status = ProviderPolicy {
+            requested: DeviceKind::Cpu,
+            allow_cpu_fallback: true,
+        }
+        .resolve()
+        .expect("CPU policy should resolve");
+
+        assert_eq!(status.active, DeviceKind::Cpu);
+        assert!(!status.fallback_used);
+        assert_eq!(status.status, ProviderSelectionStatus::Selected);
+    }
+
+    #[test]
+    fn cuda_policy_respects_disabled_fallback() {
+        let provider = detect_providers()
+            .into_iter()
+            .find(|provider| provider.kind == DeviceKind::Cuda);
+        if provider.is_some_and(|provider| !provider.available) {
+            let resolved = ProviderPolicy {
+                requested: DeviceKind::Cuda,
+                allow_cpu_fallback: false,
+            }
+            .resolve();
+            assert!(resolved.is_err());
+        }
     }
 }

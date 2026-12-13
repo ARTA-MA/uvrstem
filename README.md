@@ -47,9 +47,9 @@ The project is under active development. The capabilities below describe what is
 - **Common audio formats:** decode supported input formats and export stems as WAV, FLAC, or MP3.
 - **Audio preview:** inspect decoded input/output waveforms, play local files, and process a preview capped at 30 seconds.
 - **Useful controls:** select segment size, overlap, output format, and vocal or instrumental output options.
-- **Job management:** monitor processing and cancel jobs between audio chunks.
+- **Job management:** FIFO, bounded-concurrency processing with pending, running, completed, failed, and cancelled states.
 - **System visibility:** view CPU, memory, and inference-provider information.
-- **Resource guidance:** see an estimated spectral-buffer memory footprint and warnings for large segments.
+- **Resource guidance:** see model/audio/STFT/inference/output estimates and warnings for constrained memory budgets.
 - **Troubleshooting:** copy a privacy-conscious diagnostic report with OS, provider, model, and recent error details.
 
 ## Get started
